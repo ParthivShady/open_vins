@@ -17,7 +17,7 @@ for s in $SEQS; do
     && echo "$(date +%T) $s done" || echo "$(date +%T) $s stopped (see results/fixedsweep_$s.log)"
 done
 T4D_EUROC_RES=$RES "$PY" "$S/t4d_euroc_eval.py" summary > "$WS/results/t4d_real_summary.txt" 2>&1
-RES=$RES SEQS="$SEQS" "$PY" - << 'PYEOF' > "$WS/results/t4d_fixedsweep_summary.txt" 2>&1
+RES=$RES SEQS="$SEQS" SUMMARY=$WS/results/t4d_real_summary.txt "$PY" - << 'PYEOF' > "$WS/results/t4d_fixedsweep_summary.txt" 2>&1
 import glob, math, os, statistics as st
 res, seqs = os.environ['RES'], os.environ['SEQS'].split()
 G = 'g1t_b1.5_f0.75'
@@ -51,7 +51,27 @@ for c in FIX:
     print(f'  {c}: improved lower on {k} of {n} (sign test p {sign_p(k, n):.3g}); fixed lost track on {nl} sequence(s)')
 nl = sum(any(lost(s, x) for x in runs(s, G)) for s in seqs if (s, G) in med)
 print(f'  improved version lost track on {nl} sequence(s)')
+import re   # frozen predictions, scored exactly as the evaluation prints them (paired by seed, Wilcoxon p < 0.05)
+clear, cur = {c: [] for c in FIX}, None
+for line in open(os.environ['SUMMARY']):
+    m = re.match(r'== (\S+)', line)
+    if m: cur = m.group(1); continue
+    m = re.search(G + r' against (fixed[0-9.]+): median position ([+-][0-9.]+)%(\*?)', line)
+    if m and cur in seqs and m.group(1) in clear and m.group(3) == '*' and float(m.group(2)) > 0:
+        clear[m.group(1)].append(cur)
+print('\nP54 (improved median lower on >= 13 of 19, against each of fixed 1.5 / 2.0 / 3.0):')
+for c in ['fixed1.50', 'fixed2.00', 'fixed3.00']:
+    k = sum(med[(s, G)] < med[(s, c)] for s in seqs if (s, G) in med and (s, c) in med)
+    print(f'  {c}: {k} -> {"held" if k >= 13 else "FAILED"}')
+print('P55 (no fixed value clearly better than the improved version on more than 4 of 19):')
+for c in FIX:
+    print(f'  {c}: clearly better on {len(clear[c])} {clear[c]} -> {"held" if len(clear[c]) <= 4 else "FAILED"}')
+within = [s for s in seqs if (s, G) in med and all((s, c) in med for c in FIX)
+          and med[(s, G)] <= 1.10 * min(med[(s, c)] for c in FIX)]
+outside = [s for s in seqs if s not in within]
+print(f'P56 (within 10% of the best fixed value for each sequence on >= 14 of 19): {len(within)} -> '
+      f'{"held" if len(within) >= 14 else "FAILED"}; outside: {outside}')
 PYEOF
-grep -E "against fixed(1\.50|2\.00|3\.00):" "$WS/results/t4d_real_summary.txt" | grep "g1t_b1.5_f0.75" > "$WS/results/t4d_fixedsweep_pairs.txt"
+awk '/^== /{s=$2} /g1t_b1.5_f0.75 against fixed/ {print s": "$0}' "$WS/results/t4d_real_summary.txt" > "$WS/results/t4d_fixedsweep_pairs.txt"
 cp -a "$RES" /mnt/data/navcore_backup/ 2> /dev/null
 echo "$(date +%T) finished; summary in results/t4d_fixedsweep_summary.txt"

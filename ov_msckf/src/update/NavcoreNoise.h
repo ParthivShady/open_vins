@@ -71,6 +71,12 @@ public:
 
   // ---- published baselines (modes 6 and 7) ----
   bool huber_on() const { return mode == 7; }
+  /// mode 7 with NAVCORE_HUBER_NOGATE=1: the weight replaces the chi-square gate
+  bool huber_keeps_gated() const { return mode == 7 && huber_nogate; }
+  void huber_note_kept() {
+    if (++huber_kept == 1 || huber_kept % 100 == 0)
+      std::fprintf(stderr, "[NavCore] Huber kept %ld gate-failing features (weight replaces the gate)\n", huber_kept);
+  }
   /// mode 7: weight c/u beyond the threshold, u = sqrt(chi2/dof) at the configured noise; stores and returns the
   /// feature's variance (configured / weight)
   double huber_set(size_t featid, double u, double nominal_sq) {
@@ -84,6 +90,7 @@ public:
     if (t != iae_t) {
       iae_fold();
       iae_t = t;
+      huber_s2.clear(); // Huber values belong to one update only
     }
   }
   /// mode 6, after the chi-square test; res and S are whitened by sqrt(nominal / used), S = H P H' + nominal I
@@ -92,7 +99,11 @@ public:
       return;
     const double w2 = nominal_sq / sigma_sq(featid, nominal_sq);                   // whitening factor squared
     const double rr = res_sq / w2, hph = (S_trace - dof * nominal_sq) / w2;         // back to pixel units
-    iae_sum += (rr - hph) / dof; // unbiased one-feature estimate of the pixel-noise variance
+    const double iae_e = (rr - hph) / dof; // unbiased one-feature estimate of the pixel-noise variance
+    if (iae_robust)
+      iae_vals.push_back(iae_e);
+    else
+      iae_sum += iae_e;
     iae_n++;
     iae_nominal = nominal_sq;
   }
@@ -280,6 +291,14 @@ private:
       iae_b = std::atof(v);
     if (const char *v = std::getenv("NAVCORE_HUBER_C"))
       huber_c = std::atof(v);
+    if (const char *v = std::getenv("NAVCORE_HUBER_NOGATE"))
+      huber_nogate = (v[0] == '1');
+    if (const char *v = std::getenv("NAVCORE_IAE_ROBUST"))
+      iae_robust = (v[0] == '1');
+    if (mode == 6 && iae_robust)
+      std::fprintf(stderr, "[NavCore] IAE robust: median of the per-feature estimates in each update\n");
+    if (mode == 7 && huber_nogate)
+      std::fprintf(stderr, "[NavCore] Huber no gate: the weight replaces the chi-square gate\n");
     if (mode == 6)
       std::fprintf(stderr, "[NavCore] IAE: Sage-Husa adaptive noise, one value for all features (b %.3f, clamp %.2f-%.2f px)\n", iae_b,
                    iae_min, iae_max);
@@ -300,11 +319,23 @@ private:
   double iae_b = 0.98, iae_min = 0.25, iae_max = 10.0, iae_t = -1.0, iae_sum = 0.0, iae_nominal = 1.0;
   int iae_n = 0, iae_k = 0;
   double huber_c = 1.345;
+  bool huber_nogate = false; ///< NAVCORE_HUBER_NOGATE=1: fair Huber, the weight replaces the gate
+  bool iae_robust = false;   ///< NAVCORE_IAE_ROBUST=1: robust Sage-Husa, median instead of mean
+  long huber_kept = 0;
+  std::vector<double> iae_vals;
   std::unordered_map<size_t, double> huber_s2;
   void iae_fold() {
     if (iae_n == 0)
       return;
-    const double v = iae_sum / iae_n;                                         // this update's mean estimate
+    double v = iae_sum / iae_n;                                               // this update's mean estimate
+    if (iae_robust && !iae_vals.empty()) { // robust: median of the per-feature estimates
+      const size_t m = iae_vals.size() / 2;
+      std::nth_element(iae_vals.begin(), iae_vals.begin() + m, iae_vals.end());
+      v = iae_vals[m];
+      if (iae_vals.size() % 2 == 0)
+        v = 0.5 * (v + *std::max_element(iae_vals.begin(), iae_vals.begin() + m));
+      iae_vals.clear();
+    }
     const double d = (1.0 - iae_b) / (1.0 - std::pow(iae_b, iae_k + 1));      // Sage-Husa weight
     const double prev = iae_s2 > 0.0 ? iae_s2 : iae_nominal;
     iae_s2 = std::min(iae_max * iae_max, std::max(iae_min * iae_min, (1.0 - d) * prev + d * v));
