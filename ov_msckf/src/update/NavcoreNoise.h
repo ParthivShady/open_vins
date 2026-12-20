@@ -72,7 +72,19 @@ public:
   // ---- published baselines (modes 6 and 7) ----
   bool huber_on() const { return mode == 7; }
   /// mode 7 with NAVCORE_HUBER_NOGATE=1: the weight replaces the chi-square gate
-  bool huber_keeps_gated() const { return mode == 7 && huber_nogate; }
+  bool huber_keeps_gated() const { return mode == 7 && (huber_nogate || chang); }
+  /// mode 7 with NAVCORE_CHANG=1: Chang (2014) inflation instead of rejection
+  bool chang_on() const { return mode == 7 && chang; }
+  double chang_set(size_t featid, double lam, double nominal_sq) {
+    const double s2 = lam * nominal_sq;
+    huber_s2[featid] = s2;
+    if (lam > 1.0 && (++chang_n == 1 || chang_n % 100 == 0))
+      std::fprintf(stderr, "[NavCore] Chang inflated %ld features\n", chang_n);
+    return s2;
+  }
+  bool chang = false;  ///< NAVCORE_CHANG=1
+  double chang_m = 1.0; ///< NAVCORE_CHANG_M: threshold as a multiple of the 95% gate
+  long chang_n = 0;
   void huber_note_kept() {
     if (++huber_kept == 1 || huber_kept % 100 == 0)
       std::fprintf(stderr, "[NavCore] Huber kept %ld gate-failing features (weight replaces the gate)\n", huber_kept);
@@ -291,6 +303,12 @@ private:
       iae_b = std::atof(v);
     if (const char *v = std::getenv("NAVCORE_HUBER_C"))
       huber_c = std::atof(v);
+    if (const char *v = std::getenv("NAVCORE_CHANG"))
+      chang = (v[0] == '1');
+    if (const char *v = std::getenv("NAVCORE_CHANG_M"))
+      chang_m = std::atof(v);
+    if (mode == 7 && chang)
+      std::fprintf(stderr, "[NavCore] Chang: noise inflated until the Mahalanobis distance meets %.2f x the 95%% gate\n", chang_m);
     if (const char *v = std::getenv("NAVCORE_HUBER_NOGATE"))
       huber_nogate = (v[0] == '1');
     if (const char *v = std::getenv("NAVCORE_IAE_ROBUST"))

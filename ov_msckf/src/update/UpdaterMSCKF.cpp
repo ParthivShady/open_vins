@@ -288,6 +288,26 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
         navcore_S0.diagonal() += _options.sigma_pix_sq * Eigen::VectorXd::Ones(navcore_S0.rows());
         const double navcore_u = std::sqrt(res.dot(navcore_S0.llt().solve(res)) / std::max(1, (int)res.rows()));
         navcore_s2 = NavcoreNoise::get().huber_set((*it2)->featid, navcore_u, _options.sigma_pix_sq);
+        if (NavcoreNoise::get().chang_on()) { // NavCore baseline, Chang (2014): inflate the noise until the index meets the gate
+          const int nr = (int)res.rows();
+          const double thr = NavcoreNoise::get().chang_m * _options.chi2_multipler *
+                             (nr < 500 ? chi_squared_table[nr] : boost::math::quantile(boost::math::chi_squared(nr), 0.95));
+          double lam = 1.0;
+          if (navcore_u * navcore_u * nr > thr) { // index at the configured noise: u^2 * dof
+            Eigen::MatrixXd hph = navcore_S0;
+            hph.diagonal() -= _options.sigma_pix_sq * Eigen::VectorXd::Ones(nr);
+            Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es(hph);
+            const Eigen::ArrayXd z2 = (es.eigenvectors().transpose() * res).array().square();
+            const Eigen::ArrayXd ev = es.eigenvalues().array().max(0.0);
+            double lo = 0.0, hi = std::log(1e10); // index falls as the inflation grows: bisect on its log
+            for (int i = 0; i < 60; i++) {
+              const double mid = 0.5 * (lo + hi);
+              ((z2 / (ev + std::exp(mid) * _options.sigma_pix_sq)).sum() > 0.999 * thr ? lo : hi) = mid;
+            }
+            lam = std::exp(hi);
+          }
+          navcore_s2 = NavcoreNoise::get().chang_set((*it2)->featid, lam, _options.sigma_pix_sq);
+        }
       }
       if (navcore_s2 != _options.sigma_pix_sq) {
         const double rho = std::sqrt(_options.sigma_pix_sq / navcore_s2);
