@@ -40,7 +40,7 @@ one() {
   if [ "${REALTIME:-0}" = 1 ] && pgrep -f "run_subscribe_msckf|run_simulation|run_t4d_g1|run_t4e" > /dev/null; then
     echo "ERROR: another OpenVINS process or batch is running; real-time runs need the machine to themselves"; return 1
   fi
-  local sig beta="" pf=0 tr=0 gm="" bl="" ib hc xp=() envv=(env -u NAVCORE_R_MODE -u NAVCORE_FILTER_SIGMA -u NAVCORE_ORACLE_SCALE -u NAVCORE_EPI_NU0 -u NAVCORE_ORACLE_LOGSD -u NAVCORE_GATE_LOG -u NAVCORE_G1C_PERFRAME -u NAVCORE_G1C_INNOV -u NAVCORE_IAE_B -u NAVCORE_HUBER_C -u NAVCORE_HUBER_NOGATE -u NAVCORE_IAE_ROBUST)
+  local sig beta="" pf=0 tr=0 gm="" bl="" ib hc cm xp=() envv=(env -u NAVCORE_R_MODE -u NAVCORE_FILTER_SIGMA -u NAVCORE_ORACLE_SCALE -u NAVCORE_EPI_NU0 -u NAVCORE_ORACLE_LOGSD -u NAVCORE_GATE_LOG -u NAVCORE_G1C_PERFRAME -u NAVCORE_G1C_INNOV -u NAVCORE_IAE_B -u NAVCORE_HUBER_C -u NAVCORE_HUBER_NOGATE -u NAVCORE_IAE_ROBUST -u NAVCORE_CHANG -u NAVCORE_CHANG_M)
   case $cfg in
     fixed*) sig=${cfg#fixed} ;;
     g1c_b*_f*) beta=${cfg#g1c_b}; beta=${beta%%_f*}; sig=${cfg##*_f}
@@ -57,6 +57,8 @@ one() {
                envv+=(NAVCORE_R_MODE=6 NAVCORE_IAE_B=$ib NAVCORE_IAE_ROBUST=1) ;;
     rhub_c*_f*) bl=rhub; hc=${cfg#rhub_c}; hc=${hc%%_f*}; sig=${cfg##*_f}   # fair baseline: Huber, the weight replaces the gate
                envv+=(NAVCORE_R_MODE=7 NAVCORE_HUBER_C=$hc NAVCORE_HUBER_NOGATE=1) ;;
+    chg_m*_f*) bl=chg; cm=${cfg#chg_m}; cm=${cm%%_f*}; sig=${cfg##*_f}   # baseline: Chang (2014), noise inflated to meet the gate
+               envv+=(NAVCORE_R_MODE=7 NAVCORE_CHANG=1 NAVCORE_CHANG_M=$cm) ;;
     gate*_f*) gm=${cfg#gate}; gm=${gm%%_f*}; sig=${cfg##*_f}   # fixed noise with the chi-square gate widened gm times
                case $gm in ''|*[!0-9]*) echo "gate multiplier must be a whole number: $cfg"; return 1 ;; esac
                xp=(-p up_msckf_chi2_multipler:=$gm.0 -p up_slam_chi2_multipler:=$gm.0) ;;   # as decimals: OpenVINS reads a double
@@ -110,6 +112,9 @@ one() {
   if [ "$bl" = rhub ] && ! grep -q "\[NavCore\] Huber no gate:" "$out/run.log"; then echo "FAIL $seq $cfg run$rep: gate-free Huber not on"; return 1; fi
   if [ "$bl" = rhub ] && ! grep -q "\[NavCore\] Huber kept" "$out/run.log"; then echo "FAIL $seq $cfg run$rep: Huber kept no gate-failing feature"; return 1; fi
   if [ "$bl" != rhub ] && grep -q "\[NavCore\] Huber no gate:" "$out/run.log"; then echo "FAIL $seq $cfg run$rep: gate-free Huber on unexpectedly"; return 1; fi
+  if [ "$bl" = chg ] && ! grep -q "\[NavCore\] Chang:" "$out/run.log"; then echo "FAIL $seq $cfg run$rep: Chang baseline not on"; return 1; fi
+  if [ "$bl" = chg ] && ! grep -q "\[NavCore\] Chang inflated" "$out/run.log"; then echo "FAIL $seq $cfg run$rep: Chang inflated no feature"; return 1; fi
+  if [ "$bl" != chg ] && grep -q "\[NavCore\] Chang:" "$out/run.log"; then echo "FAIL $seq $cfg run$rep: Chang on unexpectedly"; return 1; fi
   if { [ "$bl" = hub ] || [ "$bl" = rhub ]; } && ! grep -q "\[NavCore\] Huber:" "$out/run.log"; then echo "FAIL $seq $cfg run$rep: Huber baseline not on"; return 1; fi
   if [ -z "$bl" ] && grep -q "\[NavCore\] \(IAE\|Huber\):" "$out/run.log"; then echo "FAIL $seq $cfg run$rep: a baseline switch is on unexpectedly"; return 1; fi
   if [ "$rep" = 0 ]; then   # the check run: every row must sit at the configured noise (fixed) or at/above it (G1c)
@@ -117,7 +122,7 @@ one() {
     local ok
     if [ "$bl" = iae ] || [ "$bl" = rsh ]; then   # one adaptive value: it must have moved off the configured start value
       ok=$(awk -F, -v s="$sig" 'NR > 1 && ($5 < s * 0.999999 || $5 > s * 1.000001) {b = 1} END {print b ? 1 : 0}' "$out/gate_feat.csv")
-    elif [ "$bl" = hub ] || [ "$bl" = rhub ]; then   # Huber only inflates, and some feature must have been inflated
+    elif [ "$bl" = hub ] || [ "$bl" = rhub ] || [ "$bl" = chg ]; then   # Huber and Chang only inflate, and some feature must have been inflated
       ok=$(awk -F, -v s="$sig" 'NR > 1 && $5 < s * 0.999999 {b = 1} NR > 1 && $5 > s * 1.000001 {u = 1} END {print (b || !u) ? 0 : 1}' "$out/gate_feat.csv")
     elif [ -n "$beta" ]; then ok=$(awk -F, -v s="$sig" 'NR > 1 && $5 < s * 0.999999 {b = 1} END {print b ? 0 : 1}' "$out/gate_feat.csv")
     else ok=$(awk -F, -v s="$sig" 'NR > 1 && ($5 < s * 0.999999 || $5 > s * 1.000001) {b = 1} END {print b ? 0 : 1}' "$out/gate_feat.csv"); fi
