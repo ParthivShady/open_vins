@@ -40,7 +40,7 @@ one() {
   if [ "${REALTIME:-0}" = 1 ] && pgrep -f "run_subscribe_msckf|run_simulation|run_t4d_g1|run_t4e" > /dev/null; then
     echo "ERROR: another OpenVINS process or batch is running; real-time runs need the machine to themselves"; return 1
   fi
-  local sig beta="" pf=0 tr=0 gm="" bl="" ib hc cm xp=() envv=(env -u NAVCORE_R_MODE -u NAVCORE_FILTER_SIGMA -u NAVCORE_ORACLE_SCALE -u NAVCORE_EPI_NU0 -u NAVCORE_ORACLE_LOGSD -u NAVCORE_GATE_LOG -u NAVCORE_G1C_PERFRAME -u NAVCORE_G1C_INNOV -u NAVCORE_IAE_B -u NAVCORE_HUBER_C -u NAVCORE_HUBER_NOGATE -u NAVCORE_IAE_ROBUST -u NAVCORE_CHANG -u NAVCORE_CHANG_M)
+  local sig beta="" pf=0 tr=0 sh=0 gm="" bl="" ib hc cm vr xp=() envv=(env -u NAVCORE_R_MODE -u NAVCORE_FILTER_SIGMA -u NAVCORE_ORACLE_SCALE -u NAVCORE_EPI_NU0 -u NAVCORE_ORACLE_LOGSD -u NAVCORE_GATE_LOG -u NAVCORE_G1C_PERFRAME -u NAVCORE_G1C_INNOV -u NAVCORE_IAE_B -u NAVCORE_HUBER_C -u NAVCORE_HUBER_NOGATE -u NAVCORE_IAE_ROBUST -u NAVCORE_CHANG -u NAVCORE_CHANG_M -u NAVCORE_G1C_SHUFFLE -u NAVCORE_VB_RHO -u NAVCORE_VB_ITERS -u NAVCORE_VB_GATE)
   case $cfg in
     fixed*) sig=${cfg#fixed} ;;
     g1c_b*_f*) beta=${cfg#g1c_b}; beta=${beta%%_f*}; sig=${cfg##*_f}
@@ -49,6 +49,14 @@ one() {
                envv+=(NAVCORE_R_MODE=5 NAVCORE_ORACLE_SCALE=$beta NAVCORE_NOISE_SEED=$rep NAVCORE_G1C_PERFRAME=1) ;;
     g1t_b*_f*) beta=${cfg#g1t_b}; beta=${beta%%_f*}; sig=${cfg##*_f}; tr=1   # improved version: trust factor on the boost
                envv+=(NAVCORE_R_MODE=5 NAVCORE_ORACLE_SCALE=$beta NAVCORE_NOISE_SEED=$rep NAVCORE_G1C_INNOV=1) ;;
+    shf_b*_f*) beta=${cfg#shf_b}; beta=${beta%%_f*}; sig=${cfg##*_f}; tr=1; sh=1   # control: improved version, boosts shuffled
+               envv+=(NAVCORE_R_MODE=5 NAVCORE_ORACLE_SCALE=$beta NAVCORE_NOISE_SEED=$(( rep > 0 ? rep : 1 )) NAVCORE_G1C_INNOV=1 NAVCORE_G1C_SHUFFLE=1) ;;
+    vbf_r*_f*) bl=vbf; vr=${cfg#vbf_r}; vr=${vr%%_f*}; sig=${cfg##*_f}   # VB, the gate keeps the configured noise
+               envv+=(NAVCORE_R_MODE=8 NAVCORE_VB_RHO=$vr NAVCORE_VB_GATE=fixed) ;;
+    vbp_r*_f*) bl=vbp; vr=${cfg#vbp_r}; vr=${vr%%_f*}; sig=${cfg##*_f}   # VB, learning from every feature before the gate
+               envv+=(NAVCORE_R_MODE=8 NAVCORE_VB_RHO=$vr NAVCORE_VB_GATE=pre) ;;
+    vb_r*_f*) bl=vb; vr=${cfg#vb_r}; vr=${vr%%_f*}; sig=${cfg##*_f}   # baseline: variational Bayes noise scale, one value
+               envv+=(NAVCORE_R_MODE=8 NAVCORE_VB_RHO=$vr) ;;
     iae_b*_f*) bl=iae; ib=${cfg#iae_b}; ib=${ib%%_f*}; sig=${cfg##*_f}   # baseline: Sage-Husa adaptive noise, one value
                envv+=(NAVCORE_R_MODE=6 NAVCORE_IAE_B=$ib) ;;
     hub_c*_f*) bl=hub; hc=${cfg#hub_c}; hc=${hc%%_f*}; sig=${cfg##*_f}   # baseline: Huber weight per feature
@@ -62,8 +70,9 @@ one() {
     gate*_f*) gm=${cfg#gate}; gm=${gm%%_f*}; sig=${cfg##*_f}   # fixed noise with the chi-square gate widened gm times
                case $gm in ''|*[!0-9]*) echo "gate multiplier must be a whole number: $cfg"; return 1 ;; esac
                xp=(-p up_msckf_chi2_multipler:=$gm.0 -p up_slam_chi2_multipler:=$gm.0) ;;   # as decimals: OpenVINS reads a double
-    *) echo "unknown configuration $cfg (use fixed<sigma>, g1c_b<beta>_f<sigma>, pfr_b<beta>_f<sigma> or gate<m>_f<sigma>)"; return 1 ;;
+    *) echo "unknown configuration $cfg (use fixed<sigma>, g1c_b<beta>_f<sigma>, pfr_b<beta>_f<sigma>, g1t_b<beta>_f<sigma>, shf_b<beta>_f<sigma>, vb_r<rho>_f<sigma>, iae/hub/rsh/rhub/chg or gate<m>_f<sigma>)"; return 1 ;;
   esac
+  local isvb=0; case $bl in vb|vbf|vbp) isvb=1 ;; esac
   sig=$(printf "%.3f" "$sig")   # ROS 2 needs a decimal point for doubles
   rm -rf "$out"; mkdir -p "$out"
   [ "$rep" = 0 ] && envv+=(NAVCORE_GATE_LOG=$out/gate.csv)
@@ -106,6 +115,16 @@ one() {
   if [ "$pf" = 0 ] && grep -q "\[NavCore\] G1c per-frame" "$out/run.log"; then echo "FAIL $seq $cfg run$rep: per-frame switch on unexpectedly"; return 1; fi
   if [ "$tr" = 1 ] && ! grep -q "\[NavCore\] G1c trust:" "$out/run.log"; then echo "FAIL $seq $cfg run$rep: improved-version switch not on"; return 1; fi
   if [ "$tr" = 0 ] && grep -q "\[NavCore\] G1c trust:" "$out/run.log"; then echo "FAIL $seq $cfg run$rep: improved-version switch on unexpectedly"; return 1; fi
+  if [ "$sh" = 1 ] && ! grep -q "\[NavCore\] G1c shuffled control:" "$out/run.log"; then echo "FAIL $seq $cfg run$rep: shuffled control not on"; return 1; fi
+  if [ "$sh" = 1 ] && ! grep -q "\[NavCore\] G1c shuffled boosts in" "$out/run.log"; then echo "FAIL $seq $cfg run$rep: no update was shuffled"; return 1; fi
+  if [ "$sh" = 0 ] && grep -q "\[NavCore\] G1c shuffled control:" "$out/run.log"; then echo "FAIL $seq $cfg run$rep: shuffled control on unexpectedly"; return 1; fi
+  if grep -q "\[NavCore\] G1c shuffle: [0-9]* lookups fell back" "$out/run.log"; then echo "FAIL $seq $cfg run$rep: shuffle lookups outside an update"; return 1; fi
+  if [ "$bl" = vbf ] && ! grep -q "\[NavCore\] VB: .*gate at the configured noise)" "$out/run.log"; then echo "FAIL $seq $cfg run$rep: VB fixed-gate variant not on"; return 1; fi
+  if [ "$bl" = vbp ] && ! grep -q "\[NavCore\] VB: .*learning from every feature before the gate)" "$out/run.log"; then echo "FAIL $seq $cfg run$rep: VB pre-gate variant not on"; return 1; fi
+  if [ "$bl" = vb ] && ! grep -q "\[NavCore\] VB: .*learning after the gate)" "$out/run.log"; then echo "FAIL $seq $cfg run$rep: VB after-gate variant not on"; return 1; fi
+  if [ "$isvb" = 1 ] && ! grep -q "\[NavCore\] VB: variational Bayes noise scale, one value for all features (forgetting $(printf "%.3f" "$vr")," "$out/run.log"; then
+    echo "FAIL $seq $cfg run$rep: VB baseline not on with forgetting $vr"; return 1; fi
+  if [ "$isvb" = 0 ] && grep -q "\[NavCore\] VB:" "$out/run.log"; then echo "FAIL $seq $cfg run$rep: VB on unexpectedly"; return 1; fi
   if [ "$bl" = iae ] && ! grep -q "\[NavCore\] IAE:" "$out/run.log"; then echo "FAIL $seq $cfg run$rep: Sage-Husa baseline not on"; return 1; fi
   if [ "$bl" = rsh ] && ! grep -q "\[NavCore\] IAE robust:" "$out/run.log"; then echo "FAIL $seq $cfg run$rep: robust Sage-Husa not on"; return 1; fi
   if [ "$bl" != rsh ] && grep -q "\[NavCore\] IAE robust:" "$out/run.log"; then echo "FAIL $seq $cfg run$rep: robust Sage-Husa on unexpectedly"; return 1; fi
@@ -120,7 +139,7 @@ one() {
   if [ "$rep" = 0 ]; then   # the check run: every row must sit at the configured noise (fixed) or at/above it (G1c)
     [ -s "$out/gate_feat.csv" ] || { echo "FAIL $seq $cfg run0: no gate log, so the filter never made an update (start-up failed?)"; return 1; }
     local ok
-    if [ "$bl" = iae ] || [ "$bl" = rsh ]; then   # one adaptive value: it must have moved off the configured start value
+    if [ "$bl" = iae ] || [ "$bl" = rsh ] || [ "$isvb" = 1 ]; then   # one adaptive value: it must have moved off the configured start value
       ok=$(awk -F, -v s="$sig" 'NR > 1 && ($5 < s * 0.999999 || $5 > s * 1.000001) {b = 1} END {print b ? 1 : 0}' "$out/gate_feat.csv")
     elif [ "$bl" = hub ] || [ "$bl" = rhub ] || [ "$bl" = chg ]; then   # Huber and Chang only inflate, and some feature must have been inflated
       ok=$(awk -F, -v s="$sig" 'NR > 1 && $5 < s * 0.999999 {b = 1} NR > 1 && $5 > s * 1.000001 {u = 1} END {print (b || !u) ? 0 : 1}' "$out/gate_feat.csv")

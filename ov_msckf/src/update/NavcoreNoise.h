@@ -12,6 +12,12 @@
 //            its own value only if clearly noisier than L (chi-square test, 1%); otherwise L. Beta applies.
 //   T.4d G1c: NAVCORE_R_MODE=5: configured sigma as a floor, raised to beta^2 L when the frame is noisier;
 //            flagged features add beta^2 (S/m - L). L uses per-feature normalisation (exact for mixed m).
+//   Shuffled-boost control: mode 5 with NAVCORE_G1C_SHUFFLE=1 reassigns each update's boosts at random among its
+//            features (seeded by NAVCORE_NOISE_SEED); the trust factor still uses each feature's own flag.
+//   Variational Bayes baseline: NAVCORE_R_MODE=8, one inverse-Gamma noise scale (Sarkka and Nummenmaa 2009),
+//            forgetting factor NAVCORE_VB_RHO, NAVCORE_VB_ITERS fixed-point iterations per MSCKF update.
+//            NAVCORE_VB_GATE=fixed: the MSCKF gate keeps the configured noise; =pre: learn from every feature before
+//            the gate. Unset: learn after the gate (spirals down on real data; kept for the record).
 // The oracle is connected only in run_simulation.cpp. Without it, mode 1 falls back to nominal noise.
 
 #include <cstdio>
@@ -42,6 +48,8 @@ public:
   double sigma_sq(size_t featid, double nominal_sq) {
     if (mode == 6) // baseline: Sage-Husa adaptive noise, one value for every feature
       return iae_s2 > 0.0 ? iae_s2 : nominal_sq;
+    if (mode == 8) // baseline: variational Bayes noise scale, one value for every feature
+      return vb_s2 > 0.0 ? vb_s2 : nominal_sq;
     if (mode == 7) { // baseline: Huber weight per MSCKF feature (set by UpdaterMSCKF), configured noise otherwise
       auto it = huber_s2.find(featid);
       return it != huber_s2.end() ? it->second : nominal_sq;
@@ -68,6 +76,84 @@ public:
       s *= std::exp(oracle_logsd * unit_normal(featid));
     return s * s;
   }
+
+  // ---- variational Bayes baseline (mode 8) ----
+  bool vb_on() const { return mode == 8; }
+  bool vb_fixed_gate() const { return mode == 8 && vb_gate == 1; } ///< NAVCORE_VB_GATE=fixed
+  bool vb_pregate() const { return mode == 8 && vb_gate == 2; }    ///< NAVCORE_VB_GATE=pre
+  int vb_gate = 0;
+  /// pre-gate variant: one MSCKF feature's block, in pixel units, along each eigenvector of its H P H'
+  void vb_collect(double z2, double lam) {
+    vb_pz2.push_back(z2);
+    vb_plam.push_back(lam);
+  }
+  /// pre-gate variant, once per update after every feature was seen: learn, then return the value for this update
+  double vb_flush(double nominal_sq) {
+    if (vb_pz2.empty())
+      return -1.0;
+    const double s2 = vb_update(vb_pz2, vb_plam, 0.0, (int)vb_pz2.size(), nominal_sq);
+    vb_pz2.clear();
+    vb_plam.clear();
+    return s2;
+  }
+  std::vector<double> vb_pz2, vb_plam;
+  double vb_s2 = -1.0; ///< mode 8: current shared pixel-noise variance (px^2); -1 until the first update
+  /// Stacked MSCKF update in pixel units: z2 and lam are the squared residual and the eigenvalue of H P H' along each
+  /// eigenvector, disc the squared norm of the rows removed by the compression (pure noise), n_all the rows before
+  /// compression. Returns the variance the final state update must use.
+  double vb_update(const std::vector<double> &z2, const std::vector<double> &lam, double disc, int n_all, double nominal_sq) {
+    if (n_all <= 0 || z2.size() != lam.size())
+      return vb_s2 > 0.0 ? vb_s2 : nominal_sq;
+    if (!(vb_alpha > 0.0)) { // prior: one pseudo-observation at the configured noise
+      vb_alpha = 1.0;
+      vb_beta = nominal_sq;
+    }
+    const double a0 = vb_rho * vb_alpha, b0 = vb_rho * vb_beta; // forgetting: same mean, wider
+    const double a = a0 + 0.5 * n_all;
+    auto clamp = [this](double s2) { return std::min(iae_max * iae_max, std::max(iae_min * iae_min, s2)); };
+    double s2 = clamp(b0 / a0), b = b0;
+    for (int i = 0; i < vb_iters; i++) {
+      if (i > 0)
+        s2 = clamp(b / a);
+      double q = disc; // E||y - H x||^2 + tr(H P+ H') at this s2, along each eigenvector of H P H'
+      for (size_t k = 0; k < z2.size(); k++) {
+        const double d = lam[k] + s2;
+        q += s2 * s2 * z2[k] / (d * d) + s2 * lam[k] / d;
+      }
+      b = b0 + 0.5 * q;
+    }
+    vb_alpha = a;
+    vb_beta = b;
+    vb_s2 = clamp(b / a);
+    if (++vb_k == 1 || vb_k % 200 == 0)
+      std::fprintf(stderr, "[NavCore] VB sigma %.3f px after %d updates\n", std::sqrt(vb_s2), vb_k);
+    return s2; // the value the last iteration's state posterior was computed with
+  }
+
+  // ---- shuffled-boost control (mode 5, NAVCORE_G1C_SHUFFLE=1) ----
+  /// Once per update, before its features' noise is chosen: permute the boosts the stereo test proposes for them
+  void g1c_shuffle_prepare(const std::vector<size_t> &ids) {
+    if (mode != 5 || !g1c_shuffle || g1c_perframe)
+      return;
+    shf_boost.clear();
+    std::vector<double> b;
+    b.reserve(ids.size());
+    for (size_t id : ids)
+      b.push_back(g1c_boost(id));
+    unsigned long long z = splitmix(splitmix(noise_seed + 0x2545F4914F6CDD1DULL) ^ (unsigned long long)(++shf_k));
+    for (size_t i = b.size(); i > 1; i--) { // Fisher-Yates
+      z = splitmix(z);
+      std::swap(b[i - 1], b[(size_t)(z % i)]);
+    }
+    for (size_t i = 0; i < ids.size(); i++) {
+      shf_boost[ids[i]] = b[i];
+      if (b[i] > 0.0)
+        shf_n++;
+    }
+    if (shf_k == 1 || shf_k % 1000 == 0)
+      std::fprintf(stderr, "[NavCore] G1c shuffled boosts in %ld updates (%ld boosts reassigned)\n", shf_k, shf_n);
+  }
+  bool g1c_shuffle = false; ///< NAVCORE_G1C_SHUFFLE=1
 
   // ---- published baselines (modes 6 and 7) ----
   bool huber_on() const { return mode == 7; }
@@ -255,6 +341,13 @@ public:
     const double base = std::max(nominal_sq, scale * scale * g1b_level);
     if (g1c_perframe) // per-frame version: frame level only, no per-feature excess
       return base;
+    if (g1c_shuffle) { // control: this update's boosts, the same values, reassigned at random among its features
+      auto sit = shf_boost.find(featid);
+      if (sit != shf_boost.end())
+        return base + (g1c_innov ? g1c_trust : 1.0) * sit->second;
+      if (++shf_fallback == 1 || shf_fallback % 100 == 0)
+        std::fprintf(stderr, "[NavCore] G1c shuffle: %ld lookups fell back to the feature's own boost\n", shf_fallback);
+    }
     auto it = epi_acc.find(featid);
     if (it == epi_acc.end() || it->second.second < g1b_min_test)
       return base;
@@ -299,6 +392,21 @@ private:
     if (mode == 5 && g1c_innov && !g1c_perframe)
       std::fprintf(stderr, "[NavCore] G1c trust: boost scaled by the filter residuals (start %.2f, rate %.2f, pooled 20/20, cap 50)\n",
                    g1c_trust, g1c_trust_rate);
+    if (const char *v = std::getenv("NAVCORE_G1C_SHUFFLE"))
+      g1c_shuffle = (v[0] == '1');
+    if (mode == 5 && g1c_shuffle && !g1c_perframe)
+      std::fprintf(stderr, "[NavCore] G1c shuffled control: each update's boosts reassigned at random among its features (seed %llu)\n",
+                   noise_seed);
+    if (const char *v = std::getenv("NAVCORE_VB_RHO"))
+      vb_rho = std::atof(v);
+    if (const char *v = std::getenv("NAVCORE_VB_ITERS"))
+      vb_iters = std::max(1, std::atoi(v));
+    if (const char *v = std::getenv("NAVCORE_VB_GATE"))
+      vb_gate = (std::string(v) == "fixed") ? 1 : (std::string(v) == "pre") ? 2 : 0;
+    if (mode == 8)
+      std::fprintf(stderr, "[NavCore] VB: variational Bayes noise scale, one value for all features (forgetting %.3f, %d iterations, clamp %.2f-%.2f px, %s)\n",
+                   vb_rho, vb_iters, iae_min, iae_max,
+                   vb_gate == 1 ? "gate at the configured noise" : vb_gate == 2 ? "learning from every feature before the gate" : "learning after the gate");
     if (const char *v = std::getenv("NAVCORE_IAE_B"))
       iae_b = std::atof(v);
     if (const char *v = std::getenv("NAVCORE_HUBER_C"))
@@ -362,6 +470,17 @@ private:
     iae_n = 0;
     if (iae_k % 200 == 0)
       std::fprintf(stderr, "[NavCore] IAE sigma %.3f px after %d updates\n", std::sqrt(iae_s2), iae_k);
+  }
+  double vb_rho = 0.98, vb_alpha = -1.0, vb_beta = -1.0; ///< mode 8: forgetting factor and inverse-Gamma posterior
+  int vb_iters = 3, vb_k = 0;
+  long shf_k = 0, shf_n = 0;                    ///< shuffled control: updates prepared, boosts reassigned
+  mutable long shf_fallback = 0;                ///< lookups outside a prepared update (should stay 0)
+  std::unordered_map<size_t, double> shf_boost; ///< shuffled control: featid -> boost for the current update
+  static unsigned long long splitmix(unsigned long long z) {
+    z += 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
   }
   double g1c_trust_rate = 0.1; ///< fraction of the way the trust factor moves per frame (fixed by design)
   int fb_n = 0;                ///< pooled updates that moved the trust factor

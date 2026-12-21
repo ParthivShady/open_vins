@@ -2,7 +2,7 @@
 """NavCore T.4d real data: trajectory error of OpenVINS runs on EuRoC, and the summary across runs.
 Usage:  t4d_euroc_eval.py run <run_dir> <groundtruth.csv>     one run: writes <run_dir>/ate.txt
         t4d_euroc_eval.py summary [seq ...]                   all runs under results/t4d_euroc (default: every sequence)
-        t4d_euroc_eval.py pick <seq> <fixed|g1c|pfr|gate|iae|hub|rsh|rhub|chg>               the calibration choice (rule below), printed as a config name
+        t4d_euroc_eval.py pick <seq> <fixed|g1c|pfr|gate|iae|hub|rsh|rhub|chg|vb|vbf|vbp>               the calibration choice (rule below), printed as a config name
         t4d_euroc_eval.py selftest
 Run 0 of every configuration is a logged check run and is left out of all statistics (logging can slow real-time runs).
 Calibration rule (fixed 18 Oct before any calibration run): the configuration with the lowest median position error
@@ -117,8 +117,9 @@ def summary(seqs):
         pairs = [(g, b) for g in res if g.startswith('g1c') for b in fixedlike]
         pairs += [(g, b) for g in res if g.startswith('g1c') for b in res if b.startswith('pfr')]
         pairs += [(g, b) for g in res if g.startswith('pfr') for b in fixedlike]
-        pairs += [(g, b) for g in res if g.startswith('g1t') for b in fixedlike + [c for c in res if c.startswith('g1c') or c.startswith('pfr')]]
-        baselines = [c for c in res if c.startswith('iae') or c.startswith('hub') or c.startswith('rsh') or c.startswith('rhub') or c.startswith('chg')]   # published adaptive baselines
+        pairs += [(g, b) for g in res if g.startswith('g1t') for b in fixedlike + [c for c in res if c.startswith('g1c') or c.startswith('pfr') or c.startswith('shf')]]
+        pairs += [(g, b) for g in res if g.startswith('shf') for b in fixedlike]
+        baselines = [c for c in res if c.startswith('iae') or c.startswith('hub') or c.startswith('rsh') or c.startswith('rhub') or c.startswith('chg') or c.startswith('vb')]   # published adaptive baselines
         pairs += [(g, b) for g in res if g.startswith('g1t') or g.startswith('g1c') for b in baselines]
         pairs += [(g, b) for g in baselines for b in fixedlike]
         for g, b in pairs:
@@ -137,7 +138,7 @@ def summary(seqs):
             elif len(res[g]) >= 1 and len(res[b]) >= 1:
                 rel = np.median(res[g][:, 0]) / np.median(res[b][:, 0]) - 1
                 print(f'   {g} against {b}: position {100 * rel:+.1f}% (single deterministic runs)')
-        for g in [c for c in res if c.startswith('g1c') or c.startswith('pfr') or c.startswith('g1t')]:
+        for g in [c for c in res if c.startswith('g1c') or c.startswith('pfr') or c.startswith('g1t') or c.startswith('shf')]:
             sh = [raised_share(d) for d in sorted(glob.glob(f'{RES}/{seq}/{g}/run*'))]
             sh = [x for x in sh if np.isfinite(x)]
             if sh:
@@ -162,6 +163,10 @@ def pick(seq, kind):
         choice = min(near, key=lambda c: (abs(float(c[6:].split('_')[0]) - 1.345), meds[c]))
     elif kind == 'chg':   # Chang: within 2% of the best, the threshold closest to the textbook 95% gate (multiple 1)
         choice = min(near, key=lambda c: (abs(float(c[5:].split('_')[0]) - 1.0), meds[c]))
+    elif kind == 'vb':   # VB: within 2% of the best, the forgetting factor closest to 0.98 (middle of the grid, as for Sage-Husa)
+        choice = min(near, key=lambda c: (abs(float(c[4:].split('_')[0]) - 0.98), meds[c]))
+    elif kind in ('vbf', 'vbp'):   # VB variants: within 2% of the best, the forgetting factor closest to 0.98
+        choice = min(near, key=lambda c: (abs(float(c[5:].split('_')[0]) - 0.98), meds[c]))
     elif kind == 'gate':   # smallest widening of the gate within 2% of the best
         choice = min(near, key=lambda c: (int(c[4:].split('_')[0]), meds[c]))
     else:

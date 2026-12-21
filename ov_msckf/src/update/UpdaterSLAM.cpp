@@ -149,6 +149,13 @@ void UpdaterSLAM::delayed_init(std::shared_ptr<State> state, std::vector<std::sh
   }
   rT2 = boost::posix_time::microsec_clock::local_time();
 
+  { // NavCore control: shuffled boosts, one permutation per SLAM initialisation (no-op unless NAVCORE_G1C_SHUFFLE=1)
+    std::vector<size_t> navcore_ids;
+    for (const auto &navcore_f : feature_vec)
+      navcore_ids.push_back(navcore_f->featid);
+    NavcoreNoise::get().g1c_shuffle_prepare(navcore_ids);
+  }
+
   // 4. Compute linear system for each feature, nullspace project, and reject
   auto it2 = feature_vec.begin();
   while (it2 != feature_vec.end()) {
@@ -323,6 +330,13 @@ void UpdaterSLAM::update(std::shared_ptr<State> state, std::vector<std::shared_p
   std::vector<std::shared_ptr<Type>> Hx_order_big;
   size_t ct_jacob = 0;
   size_t ct_meas = 0;
+
+  { // NavCore control: shuffled boosts, one permutation per SLAM update (no-op unless NAVCORE_G1C_SHUFFLE=1)
+    std::vector<size_t> navcore_ids;
+    for (const auto &navcore_f : feature_vec)
+      navcore_ids.push_back(navcore_f->featid);
+    NavcoreNoise::get().g1c_shuffle_prepare(navcore_ids);
+  }
 
   // 4. Compute linear system for each feature, nullspace project, and reject
   auto it2 = feature_vec.begin();

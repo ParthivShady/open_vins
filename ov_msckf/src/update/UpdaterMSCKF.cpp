@@ -236,6 +236,12 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
   size_t ct_meas = 0;
 
   navcore_row.n_after_tri = (int)feature_vec.size(); // NavCore T.3a
+  { // NavCore control: shuffled boosts, one permutation per update (no-op unless NAVCORE_G1C_SHUFFLE=1)
+    std::vector<size_t> navcore_ids;
+    for (const auto &navcore_f : feature_vec)
+      navcore_ids.push_back(navcore_f->featid);
+    NavcoreNoise::get().g1c_shuffle_prepare(navcore_ids);
+  }
 
   // 4. Compute linear system for each feature, nullspace project, and reject
   auto it2 = feature_vec.begin();
@@ -282,6 +288,8 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
     {
       NavcoreNoise::get().msckf_feature_begin(state->_timestamp); // NavCore baselines: a new update folds the last one
       double navcore_s2 = NavcoreNoise::get().sigma_sq((*it2)->featid, _options.sigma_pix_sq);
+      if (NavcoreNoise::get().vb_fixed_gate()) // NavCore VB variant: the gate keeps the configured noise
+        navcore_s2 = _options.sigma_pix_sq;
       if (NavcoreNoise::get().huber_on()) { // NavCore baseline: Huber weight from the residual at the configured noise
         Eigen::MatrixXd navcore_P0 = StateHelper::get_marginal_covariance(state, Hx_order);
         Eigen::MatrixXd navcore_S0 = H_x * navcore_P0 * H_x.transpose();
@@ -319,6 +327,13 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
     /// Chi2 distance check
     Eigen::MatrixXd P_marg = StateHelper::get_marginal_covariance(state, Hx_order);
     Eigen::MatrixXd S = H_x * P_marg * H_x.transpose();
+    if (NavcoreNoise::get().vb_pregate()) { // NavCore VB variant: every feature's block feeds the estimate, before the gate
+      const double navcore_w2v = _options.sigma_pix_sq / NavcoreNoise::get().sigma_sq(0, _options.sigma_pix_sq);
+      Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> navcore_esv(S / navcore_w2v);
+      const Eigen::VectorXd navcore_prv = navcore_esv.eigenvectors().transpose() * res;
+      for (int k = 0; k < (int)navcore_prv.size(); k++)
+        NavcoreNoise::get().vb_collect(navcore_prv(k) * navcore_prv(k) / navcore_w2v, std::max(0.0, navcore_esv.eigenvalues()(k)));
+    }
     S.diagonal() += _options.sigma_pix_sq * Eigen::VectorXd::Ones(S.rows());
     double chi2 = res.dot(S.llt().solve(res));
     NavcoreNoise::get().iae_feedback((*it2)->featid, res.squaredNorm(), S.trace(), (int)res.rows(), _options.sigma_pix_sq); // NavCore baseline
@@ -375,6 +390,10 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
     it2++;
   }
   rT3 = boost::posix_time::microsec_clock::local_time();
+  // NavCore VB variant (pre-gate): learn from this update's features before the early return below, so an update where
+  // every feature failed the gate still raises the estimate. The rows were whitened with the value before learning.
+  const double navcore_vb_s2g = NavcoreNoise::get().vb_pregate() ? NavcoreNoise::get().sigma_sq(0, _options.sigma_pix_sq) : -1.0;
+  const double navcore_vb_pre = NavcoreNoise::get().vb_pregate() ? NavcoreNoise::get().vb_flush(_options.sigma_pix_sq) : -1.0;
   navcore_row.n_gate_passed = (int)feature_vec.size();             // NavCore T.3a
   navcore_row.exit_code = (navcore_row.n_after_tri > 0) ? 1 : 4;   // NavCore T.3a
 
@@ -394,6 +413,8 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
   Hx_big.conservativeResize(ct_meas, ct_jacob);
 
   navcore_row.exit_code = 2; // NavCore T.3a
+  const double navcore_r2_all = res_big.squaredNorm(); // NavCore VB baseline: residual energy before the compression
+  const int navcore_n_all = (int)res_big.rows();
 
   // 5. Perform measurement compression
   UpdaterHelper::measurement_compress_inplace(Hx_big, res_big);
@@ -406,6 +427,26 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
 
   // Our noise is isotropic, so make it here after our compression
   Eigen::MatrixXd R_big = _options.sigma_pix_sq * Eigen::MatrixXd::Identity(res_big.rows(), res_big.rows());
+  if (NavcoreNoise::get().vb_pregate()) { // NavCore VB variant: already learned above; rows whitened with navcore_vb_s2g
+    if (navcore_vb_pre > 0.0)
+      R_big *= navcore_vb_pre / navcore_vb_s2g;
+  } else if (NavcoreNoise::get().vb_on()) { // NavCore baseline: variational Bayes noise scale (Sarkka and Nummenmaa 2009)
+    // every row was whitened by sqrt(configured / s2_gate), s2_gate being the shared value the gate used: back to pixels
+    const double navcore_s2g = NavcoreNoise::get().vb_fixed_gate() ? _options.sigma_pix_sq : NavcoreNoise::get().sigma_sq(0, _options.sigma_pix_sq);
+    const double navcore_w2 = _options.sigma_pix_sq / navcore_s2g;
+    Eigen::MatrixXd navcore_P = StateHelper::get_marginal_covariance(state, Hx_order_big);
+    Eigen::MatrixXd navcore_A = Hx_big * navcore_P * Hx_big.transpose() / navcore_w2;
+    Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> navcore_es(navcore_A);
+    const Eigen::VectorXd navcore_proj = navcore_es.eigenvectors().transpose() * res_big;
+    std::vector<double> navcore_z2(navcore_proj.size()), navcore_lam(navcore_proj.size());
+    for (int k = 0; k < (int)navcore_proj.size(); k++) {
+      navcore_z2[k] = navcore_proj(k) * navcore_proj(k) / navcore_w2;
+      navcore_lam[k] = std::max(0.0, navcore_es.eigenvalues()(k));
+    }
+    const double navcore_disc = std::max(0.0, navcore_r2_all - res_big.squaredNorm()) / navcore_w2; // rows the compression removed
+    const double navcore_s2 = NavcoreNoise::get().vb_update(navcore_z2, navcore_lam, navcore_disc, navcore_n_all, _options.sigma_pix_sq);
+    R_big *= navcore_s2 / navcore_s2g; // whitened rows: configured x s2 / s2_gate is s2 in pixel units
+  }
 
   // 6. With all good features update the state
   StateHelper::EKFUpdate(state, Hx_order_big, Hx_big, res_big, R_big);
